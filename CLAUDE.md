@@ -18,4 +18,6 @@ The pacing record is shared by every run under one home: live checks from severa
 
 A run made signed in asks the platforms in the owner's name. With the owner's sign-ins kept on the machine, make test runs signed out, and make a signed-in one only on the owner's word for that run.
 
+An installed copy of the plugin is refreshed only when the version in `.claude-plugin/plugin.json` changes: `claude plugin update` answers "already at the latest version" for a new commit under the same number. A change that should reach installed copies therefore goes out under a new version, which the owner confirms, or the copy is uninstalled and installed again.
+
 A platform's fee rules are established by pricing baskets, not by reading the parameters it publishes: Wolt's published service-fee bands describe a charge its checkout does not make. The measurements behind the present rules are in `tests/test_fees.py` and `skills/shop-master/platforms.md`.
