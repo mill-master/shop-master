@@ -39,7 +39,7 @@ def store(platform, name, offers, delivery=250, minimum=2500, **extra):
 def sample_run():
     return {
         "shape": cli.RUN_SHAPE, "at": "2026-11-27T03:00+04:00", "food": False, "signed_in": False, "point": {"lat": 41.69, "lon": 44.8, "label": "home"},
-        "listed": None, "matches": {"beta": {"rice": {"beta": {"name": "Beta", "kind": "grocery", "products": [["Rice 1kg", 800]]},
+        "listed": None, "unsearched": {}, "matches": {"beta": {"rice": {"beta": {"name": "Beta", "kind": "grocery", "products": [["Rice 1kg", 800]]},
                                                       "corner": {"name": "Corner Shop", "kind": None, "products": [["Basmati 1kg", 950], ["Rice flour", 300]]}}},
                                     "alpha": {"rice": {}}},
         "picks": {}, "unread": {}, "issued": {"alpha": 1, "beta": 1},
@@ -204,8 +204,11 @@ class Cli(unittest.TestCase):
         self.assertIn("This run was made signed out, and a cart is filled in the shopper's name.", self.cart())
         self.change(lambda run: run.update(signed_in=True))
         self.assertIn("There is no plan to take: solve first.", self.cart())
+        self.assertIn("? not looked at yet: milk, eggs, rice. The platform's first match stands for each, and `pick` confirms or changes it.", self.solve())
+        self.assertIn("Plan 1 has lines nobody has looked at (b1: milk, eggs, rice).", self.cart())   # nothing unjudged goes into a real cart
         self.assertEqual(written, [])
-        self.solve()
+        quiet(cli.pick, picks=["b1.milk=1", "b1.eggs=1", "b1.rice=1"])
+        self.assertNotIn("not looked at yet: milk", self.solve().split("\n2.")[0])
         said = self.cart()
         self.assertEqual(written, [("Beta", [("Milk 1L", 1), ("Eggs 10", 1), ("Rice 1kg", 2)], False)])
         for line in ("in your Beta cart now, 4 lines, 1 of them there before:", "2 × Rice 1kg  16.00", "Nothing is ordered. Each cart is checked and paid for in the app."):
@@ -219,7 +222,8 @@ class Cli(unittest.TestCase):
             raise RuntimeError("Wolt refused a request made for your account, so the cart was not filled and your account is left alone")
         cli.PLATFORMS = {"alpha": SimpleNamespace(), "beta": SimpleNamespace(fill_cart=refused)}
         cli.save_accounts({"beta": {"token": "t"}})
-        self.change(lambda run: (run.update(signed_in=True), run["stores"]["a1"]["offers"]["milk"][0].update(link="https://shop.example/itemid-7")))
+        self.change(lambda run: (run.update(signed_in=True), run["stores"]["a1"]["offers"]["milk"][0].update(link="https://shop.example/itemid-7"),
+                                 run["picks"].update({target: {"n": 1} for target in ("a1.milk", "a1.eggs", "b1.milk", "b1.eggs", "b1.rice")})))
         self.solve()
         said = self.cart(plan=2)   # the plan at Alpha, a platform whose carts the tool does not write
         self.assertIn("! not put in a cart: this tool writes no Alpha cart. To add by hand:", said)
@@ -476,7 +480,13 @@ class Gather(unittest.TestCase):
             return searches.discover(query, lat, lon, food)
         cli.PLATFORMS = {"shop": SimpleNamespace(discover=flaky, store=searches.store, shelf=searches.shelf)}
         report, _ = self.gather("milk", "eggs")
-        self.assertIn("! shop: cross-store search for 'eggs' failed (shop.example.test/search answered 500)", report)
+        self.assertIn("! shop: the search across stores for eggs failed (shop.example.test/search answered 500), so where it is sold there is unknown. `gather --add` searches again.", report)
+        # A failed search is not "no store matched", and the next add makes it again.
+        self.assertIn("Shop: the search for eggs failed (shop.example.test/search answered 500), so where it is sold there is unknown.", quiet(cli.matches, key="eggs"))
+        cli.PLATFORMS = {"shop": searches}
+        report, run = self.gather(add=True)
+        self.assertEqual((searches.searched.count("eggs"), run["unsearched"]), (1, {"shop": {}}))
+        self.assertNotIn("search across stores for eggs failed", report)
 
     def test_fees_are_sampled_around_the_store_s_own_minimum_whatever_the_currency(self):
         forints = store("shop", "Budapest", {}, delivery=79900, minimum=300000)

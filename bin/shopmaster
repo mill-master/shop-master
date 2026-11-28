@@ -35,7 +35,7 @@ CANDIDATES = 8   # products kept per item and store
 ALSO_LISTED = 6  # stores named after the chosen ones, for adding by hand
 ROUNDS = 3       # times a closed or unreadable store is replaced by the next in the ranking
 MATCHES_KEPT = 3 # products remembered for each store a search named for an item
-RUN_SHAPE = 4    # raised whenever what a run records changes meaning, so that an older run is gathered afresh instead of misread
+RUN_SHAPE = 5    # raised whenever what a run records changes meaning, so that an older run is gathered afresh instead of misread
 
 
 def money(amount):
@@ -292,7 +292,7 @@ def gather(args):
             sys.exit("The delivery point has changed since this run was gathered, and its stores carry the old point's fees. Gather afresh.")
         run["extended"] = now()
     else:
-        run = {"shape": RUN_SHAPE, "at": now(), "point": point, "food": args.food, "wants": {}, "stores": {}, "picks": {}, "unread": {}, "issued": {}, "matches": {}}
+        run = {"shape": RUN_SHAPE, "at": now(), "point": point, "food": args.food, "wants": {}, "stores": {}, "picks": {}, "unread": {}, "issued": {}, "matches": {}, "unsearched": {}}
     run["listed"] = None  # the plans of an earlier solve no longer describe the run
     run["signed_in"] = chosen_way(args, run, load_accounts())
     food = run["food"]
@@ -357,6 +357,10 @@ def gather(args):
         return hits, made, failed
 
     tasks = [(platform, key) for platform in platforms for key in searched]
+    if args.add:
+        # A search that failed earlier says nothing about where the item is sold, so it is made again.
+        tasks += [(platform, key) for platform in platforms for key in run["unsearched"].get(platform, {}) if key in run["wants"] and (platform, key) not in tasks]
+        searched = list(dict.fromkeys(key for _, key in tasks))
     seen, names, refused, made_at = {}, {}, {}, {}
     for (platform, key), (hits, made, failed) in zip(tasks, pool.map(search, tasks)):
         made_at[platform] = made_at.get(platform, 0) + made
@@ -374,12 +378,16 @@ def gather(args):
             if hit.get("offer") and hit["offer"]["id"] not in [offer["id"] for offer in entry.setdefault("offers", [])]:
                 entry["offers"].append(hit["offer"])  # a platform whose search already lists a store's matches in full
         run["matches"].setdefault(platform, {})[key] = matched
+        if failed:
+            run["unsearched"].setdefault(platform, {})[key] = failed[0][1]
+        else:
+            run["unsearched"].get(platform, {}).pop(key, None)
 
     # A platform that gave every search the same answer is not at this point at all, and says so once.
     away = {platform for platform, reasons in refused.items() if len(reasons) == 1 and sum(map(len, reasons.values())) == made_at[platform]}
-    for platform, reasons in refused.items():
-        problems += [f"{platform}: {reason}" if platform in away else f"{platform}: cross-store search for {query!r} failed ({reason})"
-                     for reason, queries in reasons.items() for query in (queries[:1] if platform in away else queries)]
+    for platform in away:
+        run["unsearched"].pop(platform, None)  # the platform is not here: there is nothing to search again
+        problems += [f"{platform}: {reason}" for reason in refused[platform]]
     rankings = {platform: rank(seen, platform) for platform in platforms}
     tried = set(held)
 
@@ -566,6 +574,9 @@ def show_run(run, only=None, item=None):
 
 def show_gaps(run):
     """What the run could not establish. Each line is something unknown, not something absent."""
+    for platform, keys in run["unsearched"].items():
+        for key, reason in keys.items():
+            print(f"! {platform}: the search across stores for {key} failed ({reason}), so where it is sold there is unknown. `gather --add` searches again.")
     for spec, reason in run["unread"].items():
         print(f"! {spec}: the store could not be read ({reason}). `gather --add` tries again.")
     for ref, store in run["stores"].items():
@@ -591,6 +602,11 @@ def matches(args):
     refs = {(store["platform"], store["key"]): ref for ref, store in run["stores"].items()}
     for platform, found in run["matches"].items():
         stores = found.get(args.key) or {}
+        failed = run["unsearched"].get(platform, {}).get(args.key)
+        if failed:
+            print(f"{platform.title()}: the search for {args.key} failed ({failed}), so where it is sold there is unknown. `gather --add` searches again.")
+            if not stores:
+                continue
         print(f"{platform.title()}: {len(stores)} store{'' if len(stores) == 1 else 's'} matched {args.key}; those with a name like w1 are in the run, the others can be added with gather --add --store"
               if stores else f"{platform.title()}: no store matched {args.key}")
         for key, store in stores.items():
@@ -729,6 +745,9 @@ def solve(args):
                 most = min(bound for bound in (offer.get("limit"), offer.get("stock"), count) if bound)
                 if most < count:
                     print(f"      ! {key}: {count} wanted, and the store shows {most} as the most one order can take")
+            unseen = [key for key in basket["wants"] if f"{basket['ref']}.{key}" not in run["picks"]]
+            if unseen:
+                print(f"      ? not looked at yet: {', '.join(unseen)}. The platform's first match stands for each, and `pick` confirms or changes it.")
             fees = "".join(f" + {label} {money(amount)}" if amount >= 0 else f" − {label} {money(-amount)}" for label, amount in basket["fees"])
             mine = " for your account" if basket.get("mine") else ""
             basis = {"priced": f"priced by {store['platform'].title()}{mine}", "planned": "planning estimate",
@@ -746,7 +765,8 @@ def solve(args):
         if not any(key in store["lines"] for store in stores):
             print(f"\n! {key}: no open store in the run offers it. `matches {key}` lists every store whose search named it.")
     # The plans as listed are kept, so that `cart` can put one of them into the shopper's carts by its number.
-    run["listed"] = [[{"ref": basket["ref"], "lines": [[key, lines[basket["ref"], key][0]["id"], lines[basket["ref"], key][1]] for key in basket["wants"]]}
+    run["listed"] = [[{"ref": basket["ref"], "lines": [[key, lines[basket["ref"], key][0]["id"], lines[basket["ref"], key][1]] for key in basket["wants"]],
+                       "unseen": [key for key in basket["wants"] if f"{basket['ref']}.{key}" not in run["picks"]]}
                       for basket in plan["baskets"]] for plan in listed]
     save(RUN_FILE, run)
     show_gaps(run)
@@ -767,6 +787,10 @@ def cart(args):
         sys.exit("There is no plan to take: solve first. A pick, a drop or a gather since the last solve changes the plans.")
     if not 1 <= args.plan <= len(plans):
         sys.exit(f"The last solve listed plans 1 to {len(plans)}.")
+    unseen = [f"{basket['ref']}: {', '.join(basket['unseen'])}" for basket in plans[args.plan - 1] if basket["unseen"]]
+    if unseen:
+        sys.exit(f"Plan {args.plan} has lines nobody has looked at ({'; '.join(unseen)}). The platform's first match stands there, and it is often the wrong thing. "
+                 "Confirm or change each with pick, solve again, and fill the cart then.")
     for basket in plans[args.plan - 1]:
         store = run["stores"][basket["ref"]]
         module, name = PLATFORMS[store["platform"]], store["platform"].title()
