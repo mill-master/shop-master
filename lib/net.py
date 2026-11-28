@@ -22,12 +22,20 @@ GAP = 1.0
 # A request made for a signed-in account keeps a wider berth, and is made once: the first throttle or refusal is taken as the answer.
 ACCOUNT_GAP = 3.0
 # The most one host is asked in an hour, and the most of that for a signed-in account. They are this tool's own restraint; no platform publishes a figure.
-# One comparison asks a host some 60 to 100 times. Glovo began answering 429 to requests a second apart after a day in which it was asked several hundred times an hour.
 HOURLY = 300
 ACCOUNT_HOURLY = 40
+# The most one host is asked in any five minutes. Glovo's figure comes from what was seen of it: after a day unasked it answered 429 to the 43rd request
+# of 84 seconds, and nothing in its replies states a limit. A host with no figure gets one when it first throttles.
+WINDOW = 300
+CEILING = {"api.glovoapp.com": 30}
+# A host that throttles is from then on asked at most this share of what it had been asked in the five minutes before, for a day, and never under the floor.
+LEARNED_SHARE, LEARNED_FOR, LEARNED_FLOOR = 0.75, 86400, 15
+# Seconds a request waits for room under the five-minute ceiling. A longer wait is refused with the time from which the host may be asked,
+# so that a run ends while the shopper is still there.
+PATIENCE = 20
 RETRY_ON = (429, 502, 503, 504)
 ATTEMPTS = 4
-# Seconds a host is left alone once it has answered 429 to every attempt of one request. Trying on would add to the load it is refusing.
+# Seconds a host is left alone once it has answered 429 that many times running. Trying on would add to the load it is refusing.
 REST = 600
 # What has been asked of each host and when it may next be asked. It is kept on disk so that runs one after another, or side by side, pace themselves as one.
 PACE_FILE = Path.home() / ".cache" / "shop-master" / "pace.json"
@@ -46,41 +54,102 @@ def _pace(host):
             record = json.loads(kept.read() or "{}")
         except ValueError:  # a run was stopped while writing it
             record = {}
-        yield record.setdefault(host, {})
-        kept.seek(0)
-        kept.truncate()
-        json.dump(record, kept)
+        try:
+            yield record.setdefault(host, {})
+        finally:  # what was amended is kept also when the turn is refused
+            kept.seek(0)
+            kept.truncate()
+            json.dump(record, kept)
 
 
-def _throttled(host, until):
-    refusal = RuntimeError(f"{host} is throttling and is left alone until {time.strftime('%H:%M', time.localtime(until))}")
+def _throttled(host, asked):
+    """The refusal raised while `host` is being left alone, with what it had been asked when it began to throttle."""
+    after = (asked.get("learned") or {}).get("after")
+    seen = f", after {after} request{'s' if after != 1 else ''} in five minutes," if after else ""
+    refusal = RuntimeError(f"{host} is throttling{seen} and is left alone until {time.strftime('%H:%M', time.localtime(asked['resting']))}")
     refusal.status, refusal.reply = 429, None
     return refusal
 
 
+def _ceiling(host, asked, now):
+    """The most `host` is asked in five minutes: its known figure, lowered by what a throttle taught within the last day."""
+    learned, known = asked.get("learned"), CEILING.get(host)
+    if learned and now - learned["at"] < LEARNED_FOR:
+        return min(learned["ceiling"], known or learned["ceiling"])
+    return known
+
+
 def _wait_turn(host, gap, acting=False):
-    """Take the next free moment on `host` and wait for it. Refuses while the host is being left alone, and once it has been asked as often as this tool asks in an hour."""
-    with _pace(host) as asked:
-        now = time.time()
-        if asked.get("resting", 0) > now:
-            raise _throttled(host, asked["resting"])
-        if "since" not in asked or now - asked["since"] >= 3600:
-            asked.update(since=now, count=0, for_account=0)
-        if asked["count"] >= HOURLY or (acting and asked["for_account"] >= ACCOUNT_HOURLY):
-            whose, most = (" for your account", ACCOUNT_HOURLY) if asked["count"] < HOURLY else ("", HOURLY)
-            again = time.strftime("%H:%M", time.localtime(asked["since"] + 3600))
-            raise RuntimeError(f"{host} has been asked {most} times within the hour{whose}, the most this tool asks; it may be asked again from {again}")
-        asked["count"] += 1
-        asked["for_account"] += bool(acting)
-        slot = max(now, asked.get("next", 0))
-        asked["next"] = slot + gap
-    time.sleep(slot - now)
+    """Take the next free moment on `host` and wait for it. Returns how many times running the host has answered 429.
+
+    Refuses while the host is being left alone, once it has been asked as often as this tool asks in an hour, and when room under its five-minute ceiling is more than a short wait away.
+    """
+    counted = False
+    while True:
+        with _pace(host) as asked:
+            now = time.time()
+            if asked.get("resting", 0) > now:
+                raise _throttled(host, asked)
+            if not counted:
+                if "since" not in asked or now - asked["since"] >= 3600:
+                    asked.update(since=now, count=0, for_account=0)
+                if asked["count"] >= HOURLY or (acting and asked["for_account"] >= ACCOUNT_HOURLY):
+                    whose, most = (" for your account", ACCOUNT_HOURLY) if asked["count"] < HOURLY else ("", HOURLY)
+                    again = time.strftime("%H:%M", time.localtime(asked["since"] + 3600))
+                    raise RuntimeError(f"{host} has been asked {most} times within the hour{whose}, the most this tool asks; it may be asked again from {again}")
+            recent = [moment for moment in asked.get("recent", []) if moment > now - WINDOW]
+            slot = max(now, asked.get("next", 0), asked.get("held", 0))
+            ceiling = _ceiling(host, asked, now)
+            if ceiling and len(recent) >= ceiling:
+                room = recent[-ceiling] + WINDOW  # when the oldest of that many requests is five minutes old
+                if room - now > PATIENCE:
+                    asked["recent"] = recent
+                    again = time.strftime("%H:%M", time.localtime(room + 59))
+                    raise RuntimeError(f"{host} has been asked {ceiling} times within five minutes, the most this tool asks it; it may be asked again from {again}")
+                slot = max(slot, room)
+            if not counted:
+                asked["count"] += 1
+                asked["for_account"] += bool(acting)
+                counted = True
+            asked["next"] = slot + gap
+            asked["recent"] = recent + [slot]
+        time.sleep(slot - now)
+        with _pace(host) as asked:
+            now = time.time()
+            if asked.get("resting", 0) <= now and asked.get("held", 0) <= now:
+                return asked.get("strikes", 0)
+            # The host refused another request while this one waited for its turn. The turn goes unused: this request takes a later one, or is refused if the host now rests.
+            asked["recent"] = [moment for moment in asked.get("recent", []) if moment != slot]
 
 
 def _hold(host, seconds):
-    """Keep every thread and every run off `host` for a while: a throttled host is throttling all of them."""
+    """Keep every thread and every run off `host` for a while, those already waiting for their turn included."""
     with _pace(host) as asked:
-        asked["next"] = max(asked.get("next", 0), time.time() + seconds)
+        asked["held"] = max(asked.get("held", 0), time.time() + seconds)
+
+
+def _struck(host, wait, final):
+    """Note that `host` answered 429. Returns its record when it is now to be left alone, and None when it is held for a while.
+
+    The hold grows with each refusal in a row, whichever requests they met, so that a throttling host is asked once a hold and not once for every waiting request. The first refusal in a row also teaches a ceiling: a share of what the host had been asked in the five minutes before.
+    """
+    with _pace(host) as asked:
+        now = time.time()
+        asked["strikes"] = asked.get("strikes", 0) + 1
+        if asked["strikes"] == 1:
+            sent = sum(1 for moment in asked.get("recent", []) if now - WINDOW < moment <= now)
+            most = min(int(sent * LEARNED_SHARE), _ceiling(host, asked, now) or sent)
+            asked["learned"] = {"ceiling": max(LEARNED_FLOOR, most), "after": sent, "at": now}
+        if final or asked["strikes"] >= ATTEMPTS:
+            asked.update(resting=now + REST, strikes=0)
+            return dict(asked)
+        asked["held"] = max(asked.get("held", 0), now + (float(wait) if wait.isdigit() else 4.0 * 3 ** (asked["strikes"] - 1)))
+
+
+def _settle(host):
+    """A host that answers again is no longer counted as throttling."""
+    with _pace(host) as asked:
+        asked["strikes"] = 0
 
 
 def _reply(raw):
@@ -110,12 +179,14 @@ def fetch(url, headers=None, body=None, form=None, timeout=40, acting=False, pat
     host, call = target.netloc, f"{target.netloc}{target.path}"
     attempts = ATTEMPTS if patient and not acting else 1
     for attempt in range(attempts):
-        _wait_turn(host, ACCOUNT_GAP if acting else GAP, acting)
+        struck = _wait_turn(host, ACCOUNT_GAP if acting else GAP, acting)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
                 if response.headers.get("content-encoding") == "gzip":
                     raw = gzip.decompress(raw)
+            if struck:
+                _settle(host)
             if not raw.strip():
                 return {}  # a call that only acknowledges may answer with nothing
             try:
@@ -123,18 +194,18 @@ def fetch(url, headers=None, body=None, form=None, timeout=40, acting=False, pat
             except ValueError as odd:
                 raise RuntimeError(f"{call} answered with something that is not JSON") from odd
         except urllib.error.HTTPError as error:
-            if error.code == 429 and attempt == attempts - 1:
-                with _pace(host) as asked:
-                    asked["resting"] = time.time() + REST
-                raise _throttled(host, time.time() + REST) from error
+            asks = error.headers.get("retry-after", "")
+            if error.code == 429:
+                resting = _struck(host, asks, final=acting)
+                if resting:
+                    raise _throttled(host, resting) from error
             if error.code not in RETRY_ON or attempt == attempts - 1:
                 refusal = RuntimeError(f"{call} answered {error.code}")
                 answer = error.read() if error.fp else b""
                 refusal.status, refusal.reply = error.code, _reply(gzip.decompress(answer) if answer[:2] == b"\x1f\x8b" else answer)
                 raise refusal from error
-            asked = error.headers.get("retry-after", "")
-            # A throttled host stays shut for tens of seconds; shorter waits only spend the remaining attempts.
-            _hold(host, float(asked) if asked.isdigit() else 4.0 * 3 ** attempt)
+            if error.code != 429:
+                _hold(host, float(asks) if asks.isdigit() else 4.0 * 3 ** attempt)
         except OSError as error:
             # No reply at all: a failed name lookup, a dropped connection, a timeout.
             if attempt == attempts - 1:
