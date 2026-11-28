@@ -14,6 +14,7 @@ from net import fetch, lapses
 from units import measure, money
 
 SEARCH = "https://restaurant-api.wolt.com/v1/pages/search"
+BASKETS = "https://consumer-api.wolt.com/order-xp/v1/baskets"
 AUTH = "https://authentication.wolt.com"
 SITE = "wolt.com"
 SIGN_IN_PAGE = "https://wolt.com/en/login"
@@ -55,8 +56,10 @@ def discover(query, lat, lon, food):
             hits.append({
                 "store": item["venue_slug"],
                 "name": item["venue_name"].strip(),
+                "kind": item.get("product_line"),
                 # The search reply does not say whether a store is taking orders: open ones too come without a delivery time.
                 "open": None,
+                "product": (item.get("name") or "").strip(),
                 "price": item["price"],
             })
     return hits
@@ -114,12 +117,14 @@ def shelf(store, query, lat, lon, limit=8):
             "stock": item.get("purchasable_balance"),
             "limit": item.get("max_quantity_per_purchase"),
             "note": (item.get("description") or "").strip() or None,
+            "image": next((image.get("url") for image in item.get("images") or [] if image.get("url")), None),
+            "link": f"{store['url']}/itemid-{item['id']}" if store.get("url") else None,  # Wolt sends this address on to the product's own page
         }
         by_weight = item.get("sell_by_weight_config")
         if by_weight:
             # Sold by weight in steps: one step is the unit bought, at its share of the price per kilogram.
             step = by_weight["grams_per_step"]
-            offer.update(weighed=True, size=[step, "g"], stock=None,
+            offer.update(weighed=True, size=[step, "g"], stock=None, per_kg=by_weight["price_per_kg"], weigh_by=by_weight.get("input_type"),
                          base=_half_up(by_weight["price_per_kg"] * step / 1000),
                          price=_half_up(by_weight["price_per_kg"] * step / 1000),
                          list=_half_up((item.get("original_price") or by_weight["price_per_kg"]) * step / 1000))
@@ -464,6 +469,57 @@ def _rest(session, answer):
         return f"pricing for your account failed ({answer}), so this basket is priced as for any visitor"
     keep()
     return session["resting"]["why"] + ", so this basket is priced as for any visitor and your account is left alone"
+
+
+def _basket(store, session, lat, lon):
+    """The account's basket at `store` as Wolt holds it, or None when it holds none there."""
+    page = fetch(f"{ORDER_XP}/v1/pages/baskets?lat={lat}&lon={lon}", authorized(session), acting=True)
+    return next((basket for basket in page.get("baskets") or [] if (basket.get("venue") or {}).get("id") == store["venue_id"]), None)
+
+
+def _line(offer, count, scale):
+    """One basket line as Wolt stores it: the price is that of the whole line, the dish's choices included."""
+    line = {"id": offer["id"], "count": count, "name": offer["name"], "price": (offer["base"] + offer.get("extra", 0)) // scale * count,
+            "options": offer.get("choices", []), "substitution_settings": {"is_allowed": True}}
+    if offer.get("weighed"):
+        # Goods sold by weight are written as a weight. Where Wolt takes the weight in grams the line counts as one, whatever the number of steps.
+        grams = offer["size"][0] * count
+        units = 1 if offer.get("weigh_by") == "grams" else count
+        line.update(count=units, price=(offer["per_kg"] * grams + 500) // 1000,
+                    weighted_item_info={"count": units, "purchased_weight_in_grams": grams, "weighted_item_input_type": offer.get("weigh_by") or "grams"})
+    return line
+
+
+def fill_cart(store, lines, lat, lon, replace=False):
+    """Put `lines`, (offer, count) pairs, into the signed-in account's basket at `store`. Returns what the basket holds afterwards, as Wolt reports it. Nothing is ordered.
+
+    Wolt keeps one basket for each store, and a write replaces it whole. What the shopper already had in that basket is therefore read first and written back beside the new lines, unless `replace` says to discard it. The calls are those of Wolt's own web site as two open-source clients make them.
+    """
+    session = ACCOUNT
+    if not session:
+        raise RuntimeError("Wolt is not signed in, and a cart is filled in the shopper's name")
+    if session.get("resting"):
+        raise RuntimeError(f"the Wolt account is being left alone ({session['resting']['why']})")
+    wanted = [_line(offer, count, store["scale"]) for offer, count in lines]
+    try:
+        held, kept = _basket(store, session, lat, lon), []
+        for line in (held or {}).get("items") or [] if not replace else []:
+            if line.get("id") in {new["id"] for new in wanted}:
+                continue  # the plan's own count replaces what was there
+            if line.get("options") or line.get("weighted_item_info") or not line.get("price"):
+                raise RuntimeError(f"the cart at {store['name']} already holds \"{line.get('name')}\", a line with choices or sold by weight, which this tool cannot write back unchanged. "
+                                   "Empty that cart in the app, or have it replaced with --replace.")
+            kept.append({"id": line["id"], "count": line.get("count") or 1, "name": line.get("name") or "", "price": line["price"], "options": [],
+                         "substitution_settings": {"is_allowed": bool((line.get("substitution_settings") or {}).get("is_allowed"))}})
+        fetch(BASKETS, authorized(session), {"items": kept + wanted, "venue_id": store["venue_id"], "currency": store["currency"]}, acting=True)
+        held = _basket(store, session, lat, lon)
+    except RuntimeError as answer:
+        if getattr(answer, "status", None) in (401, 403, 429):
+            raise RuntimeError(_rest(session, answer).split(", so this basket")[0] + ", so the cart was not filled and your account is left alone") from answer
+        raise
+    present = {line.get("id"): line for line in (held or {}).get("items") or []}
+    return {"lines": [(line.get("name") or "?", line.get("count") or 1, (line.get("price") or 0) * store["scale"]) for line in present.values()],
+            "kept": len(kept), "absent": [new["name"] for new in wanted if new["id"] not in present]}
 
 
 def whoami(session, lat, lon):

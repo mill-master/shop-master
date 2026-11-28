@@ -211,6 +211,70 @@ class WoltAccountPricing(unittest.TestCase):
         self.assertIn("in a form this tool does not read (KeyError: 'checkout_rows'), so it is priced as for any visitor", priced["note"])
         self.assertNotIn("authorization", calls[1][1])
 
+    def fill(self, account, held, lines, replace=False, refuse=None):
+        """Fill the cart at a store whose basket holds `held`; returns (result or error, calls). Wolt's page of baskets shows what was last written."""
+        store = {**self.STORE, "name": "Market", "scale": 1}
+        state, calls = {"items": held}, []
+
+        def page(body):
+            return {"baskets": [{"id": "other", "venue": {"id": "elsewhere"}, "items": [{"id": "x"}]}] + ([{"id": "b1", "venue": {"id": "v"}, "items": state["items"]}] if state["items"] else [])}
+
+        def write(body):
+            if refuse:
+                return refuse
+            state["items"] = body["items"]
+            return {}
+        with mock.patch.object(wolt, "fetch", recording({"pages/baskets": page, "order-xp/v1/baskets": write}, calls)), mock.patch.object(wolt, "ACCOUNT", account), \
+                mock.patch.object(wolt, "keep", lambda: None):
+            try:
+                return wolt.fill_cart(store, lines, *POINT, replace), calls
+            except RuntimeError as error:
+                return error, calls
+
+    MILK = ({"id": "milk", "name": "Milk 1L", "base": 500, "price": 450}, 2)   # under a campaign: the cart takes the shelf price, and checkout the discount
+    DISH = ({"id": "set", "name": "Khachapuri set", "base": 200, "extra": 3900, "price": 4100, "choices": [{"id": "b1", "values": [{"id": "v2", "count": 3, "price": 1300}]}]}, 1)
+    CHEESE = ({"id": "cheese", "name": "Cheese", "base": 1100, "price": 1100, "weighed": True, "size": [500, "g"], "per_kg": 2200, "weigh_by": "grams"}, 3)
+
+    def test_a_plan_s_lines_are_written_beside_what_the_cart_already_held(self):
+        # As two open-source Wolt clients write a basket: one for each store, replaced whole, a line's price that of the whole line. No real cart has yet been written by this tool.
+        held = [{"id": "tea", "count": 2, "name": "Tea", "price": 900, "options": [], "substitution_settings": {"is_allowed": False}},
+                {"id": "milk", "count": 5, "name": "Milk 1L", "price": 2500, "options": []}]
+        result, calls = self.fill(self.account(), held, [self.MILK, self.DISH, self.CHEESE])
+        self.assertEqual([url.split("order-xp/")[1].split("?")[0] for url, _, _ in calls], ["web/v1/pages/baskets", "v1/baskets", "web/v1/pages/baskets"])
+        self.assertTrue(all(headers["authorization"] == "Bearer good" for _, headers, _ in calls))
+        written = calls[1][2]
+        self.assertEqual((written["venue_id"], written["currency"]), ("v", "GEL"))
+        self.assertEqual(written["items"], [
+            {"id": "tea", "count": 2, "name": "Tea", "price": 900, "options": [], "substitution_settings": {"is_allowed": False}},
+            {"id": "milk", "count": 2, "name": "Milk 1L", "price": 1000, "options": [], "substitution_settings": {"is_allowed": True}},
+            {"id": "set", "count": 1, "name": "Khachapuri set", "price": 4100, "options": self.DISH[0]["choices"], "substitution_settings": {"is_allowed": True}},
+            {"id": "cheese", "count": 1, "name": "Cheese", "price": 3300, "options": [], "substitution_settings": {"is_allowed": True},
+             "weighted_item_info": {"count": 1, "purchased_weight_in_grams": 1500, "weighted_item_input_type": "grams"}}])
+        self.assertEqual((result["kept"], result["absent"], result["lines"][1]), (1, [], ("Milk 1L", 2, 1000)))
+
+    def test_a_cart_holding_what_cannot_be_written_back_is_left_as_it_is_unless_replaced(self):
+        held = [{"id": "pizza", "count": 1, "name": "Pizza", "price": 2500, "options": [{"id": "g", "values": [{"id": "v", "count": 1}]}]}]
+        result, calls = self.fill(self.account(), held, [self.MILK])
+        self.assertIn('the cart at Market already holds "Pizza", a line with choices or sold by weight, which this tool cannot write back unchanged.', str(result))
+        self.assertEqual(len(calls), 1)   # it looked, and wrote nothing
+        result, calls = self.fill(self.account(), held, [self.MILK], replace=True)
+        self.assertEqual(([line["id"] for line in calls[1][2]["items"]], result["kept"]), (["milk"], 0))
+
+    def test_a_refused_cart_write_rests_the_account_and_a_line_wolt_dropped_is_said(self):
+        account = self.account()
+        result, _ = self.fill(account, [], [self.MILK], refuse=refusal(403, {}))
+        self.assertEqual(str(result), "Wolt refused a request made for your account, so the cart was not filled and your account is left alone")
+        self.assertIsNone(account["resting"]["until"])
+        result, calls = self.fill(account, [], [self.MILK])
+        self.assertIn("the Wolt account is being left alone", str(result))
+        self.assertEqual(calls, [])
+        self.assertIn("Wolt is not signed in", str(self.fill(None, [], [self.MILK])[0]))
+        kept_only_tea = [{"id": "tea", "count": 1, "name": "Tea", "price": 450, "options": []}]
+        with mock.patch.object(wolt, "fetch", recording({"pages/baskets": {"baskets": [{"id": "b", "venue": {"id": "v"}, "items": kept_only_tea}]}, "order-xp/v1/baskets": {}}, [])), \
+                mock.patch.object(wolt, "ACCOUNT", self.account()), mock.patch.object(wolt, "keep", lambda: None):
+            result = wolt.fill_cart({**self.STORE, "name": "Market", "scale": 1}, [self.MILK], *POINT)
+        self.assertEqual(result["absent"], ["Milk 1L"])
+
     def test_a_refusal_rests_the_account_until_the_next_sign_in(self):
         account = self.account()
         replies = iter([refusal(403, {}), self.ROWS])

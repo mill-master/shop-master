@@ -56,7 +56,9 @@ def discover(query, lat, lon, food):
                 hits.append({
                     "store": str(provider["id"]),
                     "name": provider["name"].strip(),
+                    "kind": None,
                     "open": provider["availability"]["delivery"]["instant"],
+                    "product": ((item.get("name") or {}).get("value") or "").strip(),
                     "price": _minor(item["price"]["value"]),
                 })
     return hits
@@ -86,8 +88,18 @@ def shelf(store, query, lat, lon, limit=8):
             "stock": dish.get("available_quantity"),
             "limit": dish.get("order_limit_quantity"),
             "note": ((dish.get("description") or {}).get("value") or "").strip() or None,
+            "image": _picture(dish.get("images")),
         })
     return offers
+
+
+def _picture(images):
+    """The address of a dish's picture: Bolt nests it under layout names and sizes, some of them empty."""
+    if isinstance(images, dict):
+        images = list(images.values())
+    if isinstance(images, list):
+        return next((found for found in map(_picture, images) if found), None)
+    return images if isinstance(images, str) and images.startswith("http") else None
 
 
 def _required_choices(dish, items):

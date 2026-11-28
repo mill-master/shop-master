@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shop Master: one shopping list priced across delivery platforms, fees included.
 
-A run moves through four commands: `where` fixes the delivery point, `gather` collects the stores, their fee rules and their candidate products for each wanted item, `pick` corrects which candidate stands for an item at a store (`drop` removes a store that does not belong), and `solve` ranks the ways to buy the list. All of it works signed out. `login` signs in to a platform, from the terminal or by hand in a browser window, and the shopper then chooses for each run whether it uses the account, in which case a finished basket is priced as that account pays.
+A run moves through four commands: `where` fixes the delivery point, `gather` collects the stores, their fee rules and their candidate products for each wanted item, `pick` corrects which candidate stands for an item at a store (`drop` removes a store that does not belong), and `solve` ranks the ways to buy the list. `matches` lists every store a platform's search named for an item, which is where to look when the stores read do not have the thing wanted. All of it works signed out. `login` signs in to a platform, from the terminal or by hand in a browser window, and the shopper then chooses for each run whether it uses the account. In a signed-in run a finished basket is priced as that account pays, and `cart` puts a plan's baskets into the shopper's carts.
 """
 
 import argparse
@@ -34,7 +34,8 @@ SAMPLE_AROUND = (0.4, 1, 2, 4)  # basket sizes at which a store's fees are shown
 CANDIDATES = 8   # products kept per item and store
 ALSO_LISTED = 6  # stores named after the chosen ones, for adding by hand
 ROUNDS = 3       # times a closed or unreadable store is replaced by the next in the ranking
-RUN_SHAPE = 3    # raised whenever what a run records changes meaning, so that an older run is gathered afresh instead of misread
+MATCHES_KEPT = 3 # products remembered for each store a search named for an item
+RUN_SHAPE = 4    # raised whenever what a run records changes meaning, so that an older run is gathered afresh instead of misread
 
 
 def money(amount):
@@ -291,7 +292,8 @@ def gather(args):
             sys.exit("The delivery point has changed since this run was gathered, and its stores carry the old point's fees. Gather afresh.")
         run["extended"] = now()
     else:
-        run = {"shape": RUN_SHAPE, "at": now(), "point": point, "food": args.food, "wants": {}, "stores": {}, "picks": {}, "unread": {}, "issued": {}}
+        run = {"shape": RUN_SHAPE, "at": now(), "point": point, "food": args.food, "wants": {}, "stores": {}, "picks": {}, "unread": {}, "issued": {}, "matches": {}}
+    run["listed"] = None  # the plans of an earlier solve no longer describe the run
     run["signed_in"] = chosen_way(args, run, load_accounts())
     food = run["food"]
     fresh_wants = []
@@ -339,22 +341,42 @@ def gather(args):
 
     # Cross-store search shows which stores carry the most of the list; those are the ones worth reading closely.
     searched = list(run["wants"]) if not args.add else fresh_wants
-    tasks = [(platform, key, query) for platform in platforms for key in searched for query in run["wants"][key]["queries"]]
-    seen, names = {}, {}
-    refused = {}
-    for (platform, key, query), (hits, error) in zip(tasks, pool.map(lambda task: attempt(PLATFORMS[task[0]].discover, task[2], lat, lon, food), tasks)):
-        if error:
-            refused.setdefault(platform, {}).setdefault(error, []).append(query)
-            continue
-        for hit in hits:
-            if hit["open"] is False and not args.closed:
+
+    def search(task):
+        """One item across one platform's stores: (hits, searches made, those that failed). A further wording is searched only while the ones before it named fewer stores than a run reads: each search is a request, and the wordings mostly name the same stores."""
+        platform, key = task
+        hits, failed = [], []
+        for made, query in enumerate(run["wants"][key]["queries"], 1):
+            found, error = attempt(PLATFORMS[platform].discover, query, lat, lon, food)
+            if error:
+                failed.append((query, error))
                 continue
+            hits += [hit for hit in found if hit["open"] is not False or args.closed]
+            if len({hit["store"] for hit in hits}) >= args.per_platform:
+                break
+        return hits, made, failed
+
+    tasks = [(platform, key) for platform in platforms for key in searched]
+    seen, names, refused, made_at = {}, {}, {}, {}
+    for (platform, key), (hits, made, failed) in zip(tasks, pool.map(search, tasks)):
+        made_at[platform] = made_at.get(platform, 0) + made
+        for query, error in failed:
+            refused.setdefault(platform, {}).setdefault(error, []).append(query)
+        matched = {}
+        for hit in hits:
             names[platform, hit["store"]] = hit["name"]
             cheapest = seen.setdefault((platform, hit["store"]), {})
             cheapest[key] = min(cheapest.get(key, hit["price"]), hit["price"])
+            # What the search matched at each store is kept: it is how a store with the right thing is found when the stores read have the wrong one.
+            entry = matched.setdefault(hit["store"], {"name": hit["name"], "kind": hit.get("kind"), "products": []})
+            if hit.get("product") and len(entry["products"]) < MATCHES_KEPT and [hit["product"], hit["price"]] not in entry["products"]:
+                entry["products"].append([hit["product"], hit["price"]])
+            if hit.get("offer") and hit["offer"]["id"] not in [offer["id"] for offer in entry.setdefault("offers", [])]:
+                entry["offers"].append(hit["offer"])  # a platform whose search already lists a store's matches in full
+        run["matches"].setdefault(platform, {})[key] = matched
 
     # A platform that gave every search the same answer is not at this point at all, and says so once.
-    away = {platform for platform, reasons in refused.items() if len(reasons) == 1 and sum(map(len, reasons.values())) == sum(1 for task in tasks if task[0] == platform)}
+    away = {platform for platform, reasons in refused.items() if len(reasons) == 1 and sum(map(len, reasons.values())) == made_at[platform]}
     for platform, reasons in refused.items():
         problems += [f"{platform}: {reason}" if platform in away else f"{platform}: cross-store search for {query!r} failed ({reason})"
                      for reason, queries in reasons.items() for query in (queries[:1] if platform in away else queries)]
@@ -403,6 +425,9 @@ def gather(args):
     def stock(pair):
         ref, key = pair
         store = run["stores"][ref]
+        ready = (((run["matches"].get(store["platform"]) or {}).get(key) or {}).get(store["key"]) or {}).get("offers")
+        if ready:
+            return ready[:CANDIDATES], []  # the search across stores listed this store's matches, and asking the store again would spend a request for the same
         found, errors = [], []
         for query in run["wants"][key]["queries"]:
             offers, error = attempt(PLATFORMS[store["platform"]].shelf, store, query, lat, lon)
@@ -490,7 +515,8 @@ def describe_run(run):
     return f"Run {when} for {run['point']['label'] or 'the saved point'}, {'signed in' if run['signed_in'] else 'signed out'}"
 
 
-def show_run(run, only=None):
+def show_run(run, only=None, item=None):
+    """Print the run, one store of it, or one item at one store with each candidate's description, picture and link."""
     print(f"{describe_run(run)} ({'restaurants' if run['food'] else 'stores'})")
     asked = [f"{key} ({show_size(want['amount'])})" if "amount" in want else f"{key} ×{want['count']}" if want["count"] != 1 else key
              for key, want in run["wants"].items()]
@@ -509,6 +535,8 @@ def show_run(run, only=None):
         for note in store.get("notes", []):
             print(f"    {note}")
         for key, want in run["wants"].items():
+            if item and key != item:
+                continue
             label = key.ljust(width)
             offers = store["offers"].get(key, [])
             if not offers:
@@ -525,8 +553,11 @@ def show_run(run, only=None):
                 else:
                     count = ""
                 print(f"    {label if number == 1 else ' ' * width} {'*' if stands else ' '}{number}  {describe_offer(offer)}{count}")
-                if run["food"] and offer.get("note"):
+                if (run["food"] or item) and offer.get("note"):
                     print(f"    {' ' * width}     {offer['note'][:220]}")
+                for told, address in (("picture", offer.get("image")), ("link", offer.get("link"))) if item else ():
+                    if address:
+                        print(f"    {' ' * width}     {told}: {address}")
             if not chosen and f"{ref}.{key}" in run["picks"]:
                 print(f"    {' ' * width}     (dropped: no candidate stands for this item here)")
             elif not chosen:
@@ -544,8 +575,28 @@ def show_gaps(run):
 
 def show(args):
     run = load_run()
-    show_run(run, args.ref)
+    if args.ref and args.ref not in run["stores"]:
+        sys.exit(f"{args.ref}: no such store in the run.")
+    if args.item and args.item not in run["wants"]:
+        sys.exit(f"{args.item}: not an item of the run. Its items are {', '.join(run['wants'])}.")
+    show_run(run, args.ref, args.item)
     show_gaps(run)
+
+
+def matches(args):
+    """Every store a platform's own search named for an item, with what it matched there. It asks no platform anything."""
+    run = load_run()
+    if args.key not in run["wants"]:
+        sys.exit(f"{args.key}: not an item of the run. Its items are {', '.join(run['wants'])}.")
+    refs = {(store["platform"], store["key"]): ref for ref, store in run["stores"].items()}
+    for platform, found in run["matches"].items():
+        stores = found.get(args.key) or {}
+        print(f"{platform.title()}: {len(stores)} store{'' if len(stores) == 1 else 's'} matched {args.key}; those with a name like w1 are in the run, the others can be added with gather --add --store"
+              if stores else f"{platform.title()}: no store matched {args.key}")
+        for key, store in stores.items():
+            products = "; ".join(f"{name} {money(price)}" for name, price in store["products"])
+            kind = f" ({store['kind'].replace('_', ' ')})" if store.get("kind") else ""
+            print(f"  {refs.get((platform, key)) or f'{platform}:{key}'}  {store['name']}{kind}: {products}")
 
 
 # --- pick ------------------------------------------------------------------
@@ -570,8 +621,12 @@ def pick(args):
         if not count and "amount" in want and not units.packs(want["amount"], offers[int(number) - 1].get("size")):
             sys.exit(f"{spec}: that candidate's pack size is unknown, so say how many to buy, as in {target}={number}x2.")
         run["picks"][target] = {"n": int(number), **({"count": int(count)} if count else {})}
+    run["listed"] = None
     save(RUN_FILE, run)
     print(f"{len(args.picks)} pick(s) saved.")
+    for key in dict.fromkeys(spec.partition("=")[0].partition(".")[2] for spec in args.picks):
+        if not any(standing(run, ref, key) for ref in run["stores"]):
+            print(f"{key} now stands at no store of the run. `matches {key}` lists every store whose search named it.")
 
 
 def drop(args):
@@ -581,6 +636,7 @@ def drop(args):
             sys.exit(f"{ref}: no such store in the run.")
         del run["stores"][ref]
         run["picks"] = {target: choice for target, choice in run["picks"].items() if not target.startswith(f"{ref}.")}
+    run["listed"] = None
     save(RUN_FILE, run)
     print(f"{len(args.refs)} store(s) dropped.")
 
@@ -688,10 +744,50 @@ def solve(args):
 
     for key in run["wants"]:
         if not any(key in store["lines"] for store in stores):
-            print(f"\n! {key}: no open store in the run offers it.")
+            print(f"\n! {key}: no open store in the run offers it. `matches {key}` lists every store whose search named it.")
+    # The plans as listed are kept, so that `cart` can put one of them into the shopper's carts by its number.
+    run["listed"] = [[{"ref": basket["ref"], "lines": [[key, lines[basket["ref"], key][0]["id"], lines[basket["ref"], key][1]] for key in basket["wants"]]}
+                      for basket in plan["baskets"]] for plan in listed]
+    save(RUN_FILE, run)
     show_gaps(run)
     for note in skipped:
         print(f"! left out: {note} (use --closed to plan with it)")
+
+
+# --- cart ------------------------------------------------------------------
+
+def cart(args):
+    """Put a plan's baskets into the shopper's carts, one cart for each store of the plan. Nothing is ordered: the shopper checks out in the app."""
+    run = load_run()
+    accounts = kept_accounts()
+    if not run["signed_in"]:
+        sys.exit("This run was made signed out, and a cart is filled in the shopper's name. On their word, switch the run with `gather --add --signed-in`, solve again, and fill the cart then.")
+    plans = run.get("listed")
+    if not plans:
+        sys.exit("There is no plan to take: solve first. A pick, a drop or a gather since the last solve changes the plans.")
+    if not 1 <= args.plan <= len(plans):
+        sys.exit(f"The last solve listed plans 1 to {len(plans)}.")
+    for basket in plans[args.plan - 1]:
+        store = run["stores"][basket["ref"]]
+        module, name = PLATFORMS[store["platform"]], store["platform"].title()
+        chosen = [(next(offer for offer in store["offers"][key] if offer["id"] == offer_id), count) for key, offer_id, count in basket["lines"]]
+        print(f"{basket['ref']}  {describe_store(store)}")
+        print(f"    {store['url']}")
+        why = (f"this tool writes no {name} cart" if not hasattr(module, "fill_cart") else
+               f"{name} is not signed in" if store["platform"] not in accounts else None)
+        result, error = (None, why) if why else attempt(module.fill_cart, store, chosen, run["point"]["lat"], run["point"]["lon"], args.replace)
+        if error:
+            print(f"    ! not put in a cart: {error}. To add by hand:")
+            for offer, count in chosen:
+                print(f"      {count} × {offer['name']}" + (f"  {offer['link']}" if offer.get("link") else ""))
+            continue
+        print(f"    in your {name} cart now, {len(result['lines'])} line{'' if len(result['lines']) == 1 else 's'}"
+              + (f", {result['kept']} of them there before" if result["kept"] else "") + ":")
+        for told, count, price in result["lines"]:
+            print(f"      {count} × {told}  {money(price)}")
+        for told in result["absent"]:
+            print(f"      ! {name} did not keep: {told}")
+    print("Nothing is ordered. Each cart is checked and paid for in the app.")
 
 
 def main():
@@ -721,7 +817,12 @@ def main():
 
     p = commands.add_parser("show", help="print the current run")
     p.add_argument("ref", nargs="?", help="only this store")
+    p.add_argument("item", nargs="?", help="only this item there, with each candidate's description, picture and link")
     p.set_defaults(run=show)
+
+    p = commands.add_parser("matches", help="list every store a platform's search named for an item, with what it matched there")
+    p.add_argument("key", metavar="ITEM")
+    p.set_defaults(run=matches)
 
     p = commands.add_parser("pick", help="choose which candidate stands for an item at a store")
     p.add_argument("picks", nargs="+", metavar="REF.ITEM=N[xCOUNT]|-", help="e.g. w1.milk=2  g1.eggs=1x2 (candidate 1, two of it)  b1.rice=- (none fits)")
@@ -736,6 +837,11 @@ def main():
     p.add_argument("--top", type=int, default=3, help="plans to print (default 3)")
     p.add_argument("--closed", action="store_true", help="plan with stores that are closed now")
     p.set_defaults(run=solve)
+
+    p = commands.add_parser("cart", help="put a plan's baskets into the shopper's carts, in a signed-in run; it orders nothing")
+    p.add_argument("plan", type=int, metavar="PLAN", help="the number of a plan in the last solve")
+    p.add_argument("--replace", action="store_true", help="discard what a cart already holds, where it would otherwise be kept beside the plan's lines")
+    p.set_defaults(run=cart)
 
     p = commands.add_parser("login", help="sign in to a platform, so that a run you choose to make signed in prices a finished basket as your account pays")
     p.add_argument("platform", choices=list(PLATFORMS))

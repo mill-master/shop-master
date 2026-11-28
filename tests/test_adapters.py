@@ -88,6 +88,14 @@ class WoltShelf(unittest.TestCase):
         self.assertEqual((dish["price"], dish["base"], dish["extra"], dish["from"]), (4036, 200, 3900, True))
         self.assertEqual(dish["choices"], [{"id": "b1", "values": [{"id": "v2", "count": 3, "price": 1300}]}])
 
+    def test_a_candidate_carries_its_picture_and_a_link_to_its_own_page(self):
+        reply = {"items": [{"id": "bcd6", "name": "a broom", "price": 1706, "images": [{"url": "https://images.example/broom.jpeg", "blurhash": "x"}], "description": " long handle "}]}
+        with mock.patch.object(wolt, "fetch", answering({"items/search": reply})):
+            broom, = wolt.shelf({**self.STORE, "url": "https://wolt.com/ka/geo/tbilisi/venue/tools-market-rkoni"}, "broom", *POINT)
+        self.assertEqual((broom["image"], broom["link"], broom["note"]),
+                         ("https://images.example/broom.jpeg", "https://wolt.com/ka/geo/tbilisi/venue/tools-market-rkoni/itemid-bcd6", "long handle"))
+        self.assertEqual((self.offers["milk"]["image"], self.offers["milk"]["link"]), (None, None))
+
     def test_amounts_wolt_states_in_whole_units_are_kept_in_hundredths(self):
         # Measured in Reykjavik: Wolt states a milk at 355 kronur as 355, where it states one at 3.55 lari as 355 too.
         with mock.patch.object(wolt, "fetch", answering({"items/search": self.REPLY})):
@@ -218,14 +226,14 @@ class WoltStore(unittest.TestCase):
 
     def test_the_search_tells_stores_from_restaurants_and_leaves_open_unknown(self):
         def hit(slug, line, available=True):
-            return {"link": {"menu_item_details": {"venue_slug": slug, "venue_name": slug.title(), "product_line": line, "price": 500}},
+            return {"link": {"menu_item_details": {"venue_slug": slug, "venue_name": slug.title(), "product_line": line, "name": " Shawarma ", "price": 500}},
                     "menu_item": {"is_available": available}}
         reply = {"sections": [{"items": [hit("spar", "grocery"), hit("gpc", "pharmacy"), hit("grill", "restaurant"), hit("gone", "grocery", False)]}]}
         with mock.patch.object(wolt, "fetch", answering({"pages/search": reply})):
             stores = [hit_["store"] for hit_ in wolt.discover("x", *POINT, False)]
             dishes = wolt.discover("x", *POINT, True)
         self.assertEqual(stores, ["spar", "gpc"])
-        self.assertEqual(dishes, [{"store": "grill", "name": "Grill", "open": None, "price": 500}])
+        self.assertEqual(dishes, [{"store": "grill", "name": "Grill", "kind": "restaurant", "open": None, "product": "Shawarma", "price": 500}])
 
 
 class BoltShelf(unittest.TestCase):
@@ -279,10 +287,10 @@ class BoltShelf(unittest.TestCase):
         providers = [{"id": 7, "name": " GPC ", "availability": {"delivery": {"instant": True}}}, {"id": 8, "name": "Closed", "availability": {"delivery": {"instant": False}}}]
         sent = {}
         table = {"deliverySearch": lambda body: sent.update(search=body) or {"code": 0, "data": {"providers": providers}},
-                 "getProviderPreviewMenuItems": {"code": 0, "data": {"preview_items": {"7": {"items": {"a": {"price": {"value": 4.18}}}}, "8": {"items": {}}}}}}
+                 "getProviderPreviewMenuItems": {"code": 0, "data": {"preview_items": {"7": {"items": {"a": {"name": {"value": " Paracetamol 500 "}, "price": {"value": 4.18}}}}, "8": {"items": {}}}}}}
         with mock.patch.object(bolt, "fetch", answering(table)):
             hits = bolt.discover("paracetamol", *POINT, False)
-        self.assertEqual(hits, [{"store": "7", "name": "GPC", "open": True, "price": 418}])
+        self.assertEqual(hits, [{"store": "7", "name": "GPC", "kind": None, "open": True, "product": "Paracetamol 500", "price": 418}])
         self.assertEqual(sent["search"]["search_tab_id"], "stores")
 
 
@@ -294,7 +302,7 @@ class Glovo(unittest.TestCase):
                 "actions": [{"data": {"events": [{"data": {"shopIsOpen": is_open, "glovoCategoryId": category}}]}}]}
 
     def row(self, *prices):
-        return {"type": "CAROUSEL", "data": {"elements": [{"data": {"pricing": {"finalPrice": price}}} for price in prices]}}
+        return {"type": "CAROUSEL", "data": {"elements": [{"data": {"name": {"text": f"milk at {price}"}, "pricing": {"finalPrice": price}}} for price in prices]}}
 
     def search(self, food):
         elements = [{"type": "DISCLAIMERS", "data": {}}, self.card("spar", "4"), self.row("4,49 ₾", "5,60 ₾"), self.card("cafe", "1"), self.row("14,00 ₾"),
@@ -304,10 +312,26 @@ class Glovo(unittest.TestCase):
             return glovo.discover("milk", *POINT, food)
 
     def test_the_search_screen_is_read_card_by_card(self):
-        self.assertEqual(self.search(False), [
-            {"store": "spar", "name": "SPAR", "open": True, "price": 449}, {"store": "spar", "name": "SPAR", "open": True, "price": 560},
-            {"store": "night", "name": "NIGHT", "open": False, "price": 300}])
-        self.assertEqual(self.search(True), [{"store": "cafe", "name": "CAFE", "open": True, "price": 1400}])
+        def hit(store, is_open, kind, shown, price):
+            return {"store": store, "name": store.upper(), "open": is_open, "kind": kind, "product": f"milk at {shown}", "price": price}
+        found = self.search(False)
+        self.assertEqual([{field: value for field, value in one.items() if field != "offer"} for one in found],
+                         [hit("spar", True, "grocery", "4,49 ₾", 449), hit("spar", True, "grocery", "5,60 ₾", 560), hit("night", False, "grocery", "3,00 ₾", 300)])
+        self.assertEqual(self.search(True), [hit("cafe", True, "restaurant", "14,00 ₾", 1400)])  # a dish is left to the restaurant's own reply, which carries its choices
+
+    def test_a_store_s_row_in_the_search_is_kept_as_its_candidates(self):
+        # Glovo allows few requests: after a day unasked it refused the 43rd of 84 seconds. The search across stores already shows each store's matches.
+        row = {"type": "CAROUSEL", "data": {"elements": [
+            {"type": "PRODUCT_ITEM_CARD_V2", "data": {"name": {"text": " სანტე რძე 2.5% 1 ლ "}, "pricing": {"finalPrice": "3,75\xa0₾", "originalPrice": "6,95\xa0₾"},
+                                                      "thumbnail": {"image": "dh:pim-glovo/64d2.jpeg"}}},
+            {"type": "PRODUCT_ITEM_CARD_V2", "data": {"name": {"text": "რძე 950მლ"}, "pricing": {"finalPrice": "5,49\xa0₾"}}},
+            {"type": "BUTTON", "data": {}}]}}
+        table = {"addresslookup": self.PLACE, "seo-content": {}, "store_wall/search": {"data": {"body": {"data": {"elements": [self.card("spar", "4"), row]}}}}}
+        with mock.patch.object(glovo, "fetch", answering(table)), mock.patch.dict(glovo._places, clear=True):
+            milk, small = [found["offer"] for found in glovo.discover("milk", *POINT, False)]
+        self.assertEqual(milk, {"id": "სანტე რძე 2.5% 1 ლ", "name": "სანტე რძე 2.5% 1 ლ", "price": 375, "list": 695, "size": [1000, "ml"], "from": False, "note": None,
+                                "image": "https://glovo.dhmedia.io/image/pim-glovo/64d2.jpeg"})
+        self.assertEqual((small["price"], small["list"], small["size"], small["image"]), (549, 549, [950, "ml"], None))
 
     def test_groceries_are_searched_on_their_own_when_the_search_shows_products_for_few_stores(self):
         # Measured in Barcelona: "huevos" across every kind showed products for restaurants only, and for 22 grocery stores once groceries were asked for.

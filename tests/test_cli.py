@@ -39,6 +39,9 @@ def store(platform, name, offers, delivery=250, minimum=2500, **extra):
 def sample_run():
     return {
         "shape": cli.RUN_SHAPE, "at": "2026-11-27T03:00+04:00", "food": False, "signed_in": False, "point": {"lat": 41.69, "lon": 44.8, "label": "home"},
+        "listed": None, "matches": {"beta": {"rice": {"beta": {"name": "Beta", "kind": "grocery", "products": [["Rice 1kg", 800]]},
+                                                      "corner": {"name": "Corner Shop", "kind": None, "products": [["Basmati 1kg", 950], ["Rice flour", 300]]}}},
+                                    "alpha": {"rice": {}}},
         "picks": {}, "unread": {}, "issued": {"alpha": 1, "beta": 1},
         "wants": {"milk": {"count": 1, "queries": ["milk"]}, "eggs": {"count": 1, "queries": ["eggs"]}, "rice": {"count": 2, "queries": ["rice"]}},
         "stores": {
@@ -103,7 +106,7 @@ class Cli(unittest.TestCase):
             run["stores"]["a1"]["offers"]["eggs"] = [offer("Eggs", 700), offer("Eggs 10", 600, size=[10, "pc"]), offer("Eggs 15", 850, size=[15, "pc"])]
             run["stores"]["b1"]["offers"]["eggs"] = [offer("Egg, farm", 125)]
         self.change(ask_for_twenty)
-        table = quiet(cli.show, ref=None)
+        table = quiet(cli.show, ref=None, item=None)
         self.assertIn(" 1  Eggs  7.00  → size unknown", table)
         self.assertIn("*2  Eggs 10  [10 pc]  6.00 (0.60/pc)  → ×2", table)
         self.assertIn(" 3  Eggs 15  [15 pc]  8.50 (0.57/pc)  → ×2", table)
@@ -156,6 +159,76 @@ class Cli(unittest.TestCase):
         self.assertIn("for home, signed in; amounts in GEL", report)
         self.assertIn("(priced by Beta for your account)", report)
 
+    def test_every_store_a_search_named_for_an_item_can_be_listed(self):
+        # Where the stores read have the wrong thing, this is how the store with the right one is found: by what each store's match was.
+        said = quiet(cli.matches, key="rice").splitlines()
+        self.assertEqual(said, [
+            "Beta: 2 stores matched rice; those with a name like w1 are in the run, the others can be added with gather --add --store",
+            "  b1  Beta (grocery): Rice 1kg 8.00",
+            "  beta:corner  Corner Shop: Basmati 1kg 9.50; Rice flour 3.00",
+            "Alpha: no store matched rice"])
+        with self.assertRaises(SystemExit) as stopped:
+            quiet(cli.matches, key="broom")
+        self.assertIn("broom: not an item of the run. Its items are milk, eggs, rice.", str(stopped.exception))
+
+    def test_an_item_left_standing_nowhere_points_to_the_stores_that_matched_it(self):
+        said = quiet(cli.pick, picks=["b1.rice=-"])
+        self.assertIn("rice now stands at no store of the run. `matches rice` lists every store whose search named it.", said)
+        self.assertIn("! rice: no open store in the run offers it. `matches rice` lists every store whose search named it.", self.solve())
+        self.assertNotIn("stands at no store", quiet(cli.pick, picks=["a1.milk=2"]))
+
+    def test_one_item_at_one_store_is_shown_with_what_tells_its_kind(self):
+        self.change(lambda run: run["stores"]["b1"]["offers"].update(rice=[offer("Rice 1kg", 800, note="long grain", image="https://images.example/rice.jpg", link="https://shop.example/itemid-1")]))
+        said = quiet(cli.show, ref="b1", item="rice")
+        for line in ("long grain", "picture: https://images.example/rice.jpg", "link: https://shop.example/itemid-1"):
+            self.assertIn(line, said)
+        self.assertNotIn("milk", said.split("fees (")[1])
+        self.assertNotIn("picture:", quiet(cli.show, ref="b1", item=None))
+
+    def cart(self, **options):
+        """Run `cart`; returns what it printed, or what it stopped with."""
+        try:
+            return quiet(cli.cart, **{"plan": 1, "replace": False, **options})
+        except SystemExit as stopped:
+            return str(stopped)
+
+    def test_a_plan_s_baskets_go_into_the_shopper_s_carts_in_a_signed_in_run(self):
+        written = []
+
+        def fill_cart(store, lines, lat, lon, replace):
+            written.append((store["name"], [(chosen["name"], count) for chosen, count in lines], replace))
+            return {"lines": [("Tea", 1, 450)] + [(chosen["name"], count, chosen["price"] * count) for chosen, count in lines], "kept": 1, "absent": []}
+        cli.PLATFORMS = {"alpha": SimpleNamespace(), "beta": SimpleNamespace(fill_cart=fill_cart)}
+        cli.save_accounts({"beta": {"token": "t"}})
+        self.solve()
+        self.assertIn("This run was made signed out, and a cart is filled in the shopper's name.", self.cart())
+        self.change(lambda run: run.update(signed_in=True))
+        self.assertIn("There is no plan to take: solve first.", self.cart())
+        self.assertEqual(written, [])
+        self.solve()
+        said = self.cart()
+        self.assertEqual(written, [("Beta", [("Milk 1L", 1), ("Eggs 10", 1), ("Rice 1kg", 2)], False)])
+        for line in ("in your Beta cart now, 4 lines, 1 of them there before:", "2 × Rice 1kg  16.00", "Nothing is ordered. Each cart is checked and paid for in the app."):
+            self.assertIn(line, said)
+        self.assertIn("The last solve listed plans 1 to", self.cart(plan=9))
+        quiet(cli.pick, picks=["b1.milk=1"])   # the plans no longer describe the run
+        self.assertIn("There is no plan to take: solve first.", self.cart())
+
+    def test_a_basket_the_tool_cannot_put_in_a_cart_is_listed_for_adding_by_hand(self):
+        def refused(store, lines, lat, lon, replace):
+            raise RuntimeError("Wolt refused a request made for your account, so the cart was not filled and your account is left alone")
+        cli.PLATFORMS = {"alpha": SimpleNamespace(), "beta": SimpleNamespace(fill_cart=refused)}
+        cli.save_accounts({"beta": {"token": "t"}})
+        self.change(lambda run: (run.update(signed_in=True), run["stores"]["a1"]["offers"]["milk"][0].update(link="https://shop.example/itemid-7")))
+        self.solve()
+        said = self.cart(plan=2)   # the plan at Alpha, a platform whose carts the tool does not write
+        self.assertIn("! not put in a cart: this tool writes no Alpha cart. To add by hand:", said)
+        self.assertIn("1 × Chocolate milk 200ml  https://shop.example/itemid-7", said)
+        said = self.cart(plan=1)
+        self.assertIn("! not put in a cart: Wolt refused a request made for your account, so the cart was not filled and your account is left alone. To add by hand:", said)
+        cli.save_accounts({})
+        self.assertIn("! not put in a cart: Beta is not signed in. To add by hand:", self.cart(plan=1))
+
     def test_a_run_kept_by_another_version_is_gathered_afresh(self):
         self.change(lambda run: run.update(shape=1))
         with self.assertRaises(SystemExit) as refusal:
@@ -190,11 +263,11 @@ class Cli(unittest.TestCase):
     def test_failed_lookup_is_reported_as_unknown_not_as_absent(self):
         self.change(lambda run: run["stores"]["a1"]["failed"].update(rice="api.example.test/search answered 429"))
         self.assertIn("a1 rice: a lookup failed, so the candidates may be incomplete (api.example.test/search answered 429)", self.solve())
-        self.assertIn("?  lookup failed, so unknown", quiet(cli.show, ref="a1"))
+        self.assertIn("?  lookup failed, so unknown", quiet(cli.show, ref="a1", item=None))
 
     def test_a_store_that_could_not_be_read_is_reported_with_every_report(self):
         self.change(lambda run: run["unread"].update({"alpha:gamma": "api.example.test/store could not be reached (no route)"}))
-        for report in (self.solve(), quiet(cli.show, ref=None)):
+        for report in (self.solve(), quiet(cli.show, ref=None, item=None)):
             self.assertIn("! alpha:gamma: the store could not be read (api.example.test/store could not be reached (no route))", report)
 
     def test_threshold_hint_is_printed_when_the_extra_goods_mostly_pay_for_themselves(self):
@@ -202,7 +275,7 @@ class Cli(unittest.TestCase):
         self.assertIn("3.50 more goods here would cut the fees by 3.50", self.solve(max_stores=1, top=1))
 
     def test_show_marks_the_standing_candidate(self):
-        table = quiet(cli.show, ref=None)
+        table = quiet(cli.show, ref=None, item=None)
         self.assertIn("*1  Chocolate milk 200ml", table)
         self.assertIn(" 2  Milk 1L", table)
         self.assertIn("-  nothing found", table)
@@ -248,12 +321,13 @@ class Cli(unittest.TestCase):
 
 
 def shop(shelves, broken=(), closed=()):
-    """A platform with fixed shelves: {store: {query: [(name, price), ...]}}. A store named in `broken` fails its first read."""
-    broken = set(broken)
+    """A platform with fixed shelves: {store: {query: [(name, price), ...]}}. A store named in `broken` fails its first read. `searched` lists the wordings searched across stores."""
+    broken, asked = set(broken), []
 
     def discover(query, lat, lon, food):
-        return [{"store": key, "name": key.title(), "open": None, "price": price}
-                for key, shelf in shelves.items() for _, price in shelf.get(query, [])]
+        asked.append(query)
+        return [{"store": key, "name": key.title(), "kind": "grocery", "open": None, "product": name, "price": price}
+                for key, shelf in shelves.items() for name, price in shelf.get(query, [])]
 
     def read(key, lat, lon):
         if key in broken:
@@ -267,7 +341,7 @@ def shop(shelves, broken=(), closed=()):
             raise RuntimeError("shop.example.test/search answered 429")
         return [offer(name, price) for name, price in shelves[record["key"]].get(query, [])]
 
-    return SimpleNamespace(discover=discover, store=read, shelf=shelf)
+    return SimpleNamespace(discover=discover, store=read, shelf=shelf, searched=asked)
 
 
 class Gather(unittest.TestCase):
@@ -351,6 +425,39 @@ class Gather(unittest.TestCase):
             report, run = self.gather("milk", signed_in=None)
         self.assertFalse(run["signed_in"])
         self.assertIn("for home, signed out (stores)", report)
+
+    def test_what_each_store_matched_is_kept_with_the_run(self):
+        _, run = self.gather("milk", "paracetamol")
+        self.assertEqual(run["matches"]["shop"]["milk"], {"full": {"name": "Full", "kind": "grocery", "products": [["Milk 1L", 550]]},
+                                                          "half": {"name": "Half", "kind": "grocery", "products": [["Milk 1L", 500]]}})
+        self.assertEqual(list(run["matches"]["shop"]["paracetamol"]), ["pharmacy"])
+        said = quiet(cli.matches, key="milk")
+        self.assertIn("  shop:full  Full (grocery): Milk 1L 5.50", said)   # not read into the run, and named as --store takes it
+        self.assertIn("  s2  Half (grocery): Milk 1L 5.00", said)
+
+    def test_a_store_s_matches_listed_by_the_search_are_its_candidates_and_the_store_is_not_asked_again(self):
+        searches, shelved = shop(self.shelves), []
+
+        def discover(query, lat, lon, food):
+            return [{**hit, "offer": offer(hit["product"], hit["price"])} for hit in searches.discover(query, lat, lon, food)]
+
+        def shelf(record, query, lat, lon):
+            shelved.append((record["key"], query))
+            return searches.shelf(record, query, lat, lon)
+        cli.PLATFORMS = {"shop": SimpleNamespace(discover=discover, store=searches.store, shelf=shelf)}
+        _, run = self.gather("milk", "eggs")
+        self.assertEqual([found["name"] for found in run["stores"]["s1"]["offers"]["milk"]], ["Milk 1L"])
+        self.assertEqual(shelved, [])
+        _, run = self.gather(add=True, store=["shop:pharmacy"])   # a store the searches did not name is asked itself
+        self.assertEqual(sorted(shelved), [("pharmacy", "eggs"), ("pharmacy", "milk")])
+
+    def test_a_second_wording_is_searched_across_stores_only_where_the_first_named_too_few(self):
+        # Each search is a request to the platform, and the wordings mostly name the same stores.
+        self.gather("eggs=eggs|kvertskhi", "milk=milk|rdze", per_platform=1)
+        self.assertEqual(sorted(cli.PLATFORMS["shop"].searched), ["eggs", "milk"])
+        cli.PLATFORMS = {"shop": shop(self.shelves)}
+        self.gather("eggs=eggs|kvertskhi", "milk=milk|rdze", per_platform=2)   # eggs are named at one store only, milk at two
+        self.assertEqual(sorted(cli.PLATFORMS["shop"].searched), ["eggs", "kvertskhi", "milk"])
 
     def test_a_platform_that_is_not_at_this_point_says_so_once(self):
         def nowhere(query, lat, lon, food):

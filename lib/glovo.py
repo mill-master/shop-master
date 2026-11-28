@@ -153,14 +153,25 @@ def _cards(elements, food):
             if not state:
                 raise RuntimeError(f"Glovo's search card for {element['data'].get('slug')} came without the store's state")
             title = ((element["data"].get("title") or {}).get("text") or {}).get("text")
-            card = {"store": element["data"]["slug"], "name": title or element["data"]["slug"], "open": state["shopIsOpen"] == "true"}
+            card = {"store": element["data"]["slug"], "name": title or element["data"]["slug"], "open": state["shopIsOpen"] == "true",
+                    "kind": {FOOD_CATEGORY: "restaurant", GROCERIES: "grocery"}.get(state["glovoCategoryId"])}
             if (state["glovoCategoryId"] == FOOD_CATEGORY) != food:
                 card = None
         elif kind == "CAROUSEL" and card:
             for product in element["data"]["elements"]:
-                shown = (product["data"].get("pricing") or {}).get("finalPrice")
-                if shown:
-                    hits.append({**card, "price": money(shown)})
+                pricing = (product.get("data") or {}).get("pricing") or {}
+                if not pricing.get("finalPrice"):
+                    continue
+                name, price = ((product["data"].get("name") or {}).get("text") or "").strip(), money(pricing["finalPrice"])
+                hit = {**card, "product": name, "price": price}
+                if not food and name:
+                    # The row is that store's shelf for this search: what a customer with no subscription pays, the old price beside it, and the picture.
+                    # Kept as candidates, it spares asking the store itself, and Glovo allows few requests. A dish is left to the store's own reply, which carries its choices.
+                    picture = (product["data"].get("thumbnail") or {}).get("image") or ""
+                    hit["offer"] = {"id": name, "name": name, "price": price, "list": max(price, money(pricing["originalPrice"])) if pricing.get("originalPrice") else price,
+                                    "size": measure(name), "from": False, "note": None,
+                                    "image": f"https://glovo.dhmedia.io/image/{picture[3:]}" if picture.startswith("dh:") else None}
+                hits.append(hit)
             card = None
     return hits
 
@@ -183,6 +194,7 @@ def shelf(store, query, lat, lon, limit=8):
                 "size": measure(product["name"]),
                 "from": bool(product.get("attributeGroups")),
                 "note": (product.get("description") or "").strip() or None,
+                "image": product.get("imageUrl"),
             }
             promotion = product.get("promotion") or {}
             if promotion.get("price") and not promotion.get("isPrime"):
