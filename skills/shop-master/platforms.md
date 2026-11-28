@@ -84,7 +84,7 @@ Of some thirty stores and restaurants sampled, three ran a basket offer for ever
 
 The API refuses requests without most of the web client's `glovo-*` headers (the adapter sends the set that worked), and store calls need the city and country codes, which `GET /v3/addresslookup/pub/coordinates` returns for a coordinate pair. The delivery point travels in headers.
 
-Glovo allows few requests. On 2026-11-28, from a connection that had not asked it for a day, the 43rd request of 84 seconds was answered `429`: 16 in the first 16 seconds, 6 more, and 21 a second apart. The day before, runs of 26 and of 31 requests passed, and so did one of 74 in two minutes. Its replies come through CloudFront and state no limit. The tool asks it at most thirty times in five minutes, and takes each store's candidates from the search across stores so that a comparison fits in that.
+Glovo allows few requests. On 2026-11-28, from a connection that had not asked it for a day, the 43rd request of 84 seconds was answered `429`: 16 in the first 16 seconds, 6 more, and 21 a second apart. The day before, runs of 26 and of 31 requests passed, and so did one of 74 in two minutes. Its replies come through CloudFront and state no limit. The tool asks it at most thirty times in five minutes, and takes each store's candidates from the search across stores so that a comparison fits in that. The allowance is not a plain count over five minutes: a third run ten minutes after the first, held to thirty requests in five minutes, was refused once more. A refusal lowers the tool's ceiling for a day.
 
 | Purpose | Call |
 |---|---|
@@ -200,7 +200,7 @@ The tool does not sign in to Bolt Food. Its web site signs in by phone number an
 Two decisions shape this.
 
 - The window carries no debugging channel, and the tool learns that the sign-in is over from the browser closing. With Chrome 158 on Linux, a page in a window opened with a debugging port saw `navigator.webdriver` as true, and a page in a plain window saw it as false. A sign-in page can read that flag, and these pages run captchas.
-- The session is read from a profile of the tool's own and not from the shopper's everyday browser, so that the tool is its one holder. Renewal replaces the refresh token on both platforms (Wolt's may be replaced, Glovo's reply carries a new one), and two holders of one token would sign each other out.
+- The session is read from a profile of the tool's own and not from the shopper's everyday browser, so that the tool is its one holder. Renewal replaces the refresh token on both platforms (Wolt's may be replaced, Glovo's reply carries a new one), and two holders of one token would sign each other out. Seen with a real account: a copy of the kept sign-ins on a second computer held a Wolt refresh token that no longer matched the first computer's after one renewal there.
 
 What each site keeps, read from the code of its web site:
 
