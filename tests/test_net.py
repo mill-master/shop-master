@@ -205,8 +205,9 @@ class Fetch(unittest.TestCase):
             body = io.BytesIO(raw)
             body.headers = {}
             return lambda request, timeout: body
-        with mock.patch.object(net.urllib.request, "urlopen", answering(b"")):
-            self.assertEqual(net.fetch("https://example.test/logout"), {})
+        for nothing in (b"", b"null"):
+            with mock.patch.object(net.urllib.request, "urlopen", answering(nothing)):
+                self.assertEqual(net.fetch("https://example.test/logout"), {})
         with mock.patch.object(net.urllib.request, "urlopen", answering(b"<html>busy</html>")), \
                 self.assertRaisesRegex(RuntimeError, r"^example.test/logout answered with something that is not JSON$"):
             net.fetch("https://example.test/logout")

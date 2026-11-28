@@ -147,7 +147,7 @@ Signing in takes a password or a code, which should not pass through this conver
 
 Bolt Food is read signed out only. Its fraud protection refused the one sign-in tried with a real account, and the tool neither tries again nor looks for a way past it. When Bolt Plus could change the answer, ask the shopper whether they hold it.
 
-The token stays in a file only they can read, and `logout PLATFORM` removes it. When a sign-in stops, pass the shopper the tool's message unaltered, since it says what to do next. As of 2026-11-28 no basket has yet been priced for a real account and no real cart has been written, so read the first signed-in totals with care, and after a `cart` tell the shopper to look the cart over in the app.
+The token stays in a file only they can read, and `logout PLATFORM` removes it. When a sign-in stops, pass the shopper the tool's message unaltered, since it says what to do next. As of 2026-11-28 a real Wolt cart has been written with one plain product and removed again. A dish with choices, goods sold by weight and a cart that already held something have not been tried on a real account, and no basket has yet been priced for one. So read the first signed-in totals with care, and after a `cart` tell the shopper to look the cart over in the app.
 
 ## Dishes
 

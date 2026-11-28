@@ -518,7 +518,7 @@ def fill_cart(store, lines, lat, lon, replace=False):
             raise RuntimeError(_rest(session, answer).split(", so this basket")[0] + ", so the cart was not filled and your account is left alone") from answer
         raise
     present = {line.get("id"): line for line in (held or {}).get("items") or []}
-    return {"lines": [(line.get("name") or "?", line.get("count") or 1, (line.get("price") or 0) * store["scale"]) for line in present.values()],
+    return {"id": (held or {}).get("id"), "lines": [(line.get("name") or "?", line.get("count") or 1, (line.get("price") or 0) * store["scale"]) for line in present.values()],
             "kept": len(kept), "absent": [new["name"] for new in wanted if new["id"] not in present]}
 
 

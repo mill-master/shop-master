@@ -43,7 +43,7 @@ Claude searches the three platforms, works out which product on each shelf is th
 
 Its words "about" and "priced by Wolt" say how far each total can be trusted, which the next section explains; the ratings are each platform's own, a percentage on Glovo and out of ten on Wolt.
 
-When no store has everything, it finds the division between two stores that costs least, moving an item to the dearer shelf where that lifts a basket over a fee threshold. A list that mixes groceries with a pharmacy or household item gets a store for each kind.
+When the store that has most of your list lacks one thing, Claude looks for it at the other stores the apps name, a hardware store for a broom, and plans two orders. Items that both stores sell go into whichever basket keeps the fees lowest, for instance to lift a small basket over the amount below which a small-order fee is charged.
 
 ## How far to trust a total
 
@@ -57,7 +57,7 @@ For that reason the cheapest plan whose fees are all known, tagged "best with ev
 
 ## What it does not do
 
-- It does not order, pay, or fill a cart. You check out in the app.
+- It does not order or pay. You check out in the app, where you look over what is in the cart before paying.
 - Without your account it cannot know your prices. New-customer offers and subscriber prices are listed where a platform advertises them and left out of the totals. With a subscription you pay less on that platform than shown: with Wolt+ in Georgia by up to the delivery fee and most of the service fee, while Glovo Prime and Bolt Plus publish no figures. Claude will say which way that tilts a close comparison.
 
 ## Where it works
@@ -66,11 +66,11 @@ A platform that does not deliver to your address is left out of the comparison, 
 
 ## Signing in
 
-No account is needed for anything above. Signing in is optional and buys one thing: the Wolt baskets in Claude's answer are priced as your account pays, Wolt+ and personal offers included. On Glovo it only reads whether you hold a subscription. Bolt Food is read signed out only, because its fraud protection refuses a sign-in from this tool.
+No account is needed for anything above. Signing in is optional and buys two things on Wolt. The baskets in Claude's answer are priced as your account pays, Wolt+ and personal offers included. And when you say so, Claude puts the plan you chose into your Wolt carts, one cart for each store of the plan, for you to check and pay in the app. On Glovo it only reads whether you hold a subscription. Bolt Food is read signed out only, because its fraud protection refuses a sign-in from this tool.
 
-Before each request Claude asks whether to run it signed in or signed out, and says what each changes. A signed-out run asks nothing in your name, and its totals leave a membership's discount out. No cart is filled in either.
+Before each request Claude asks whether to run it signed in or signed out, and says what each changes. A signed-out run asks nothing in your name: its totals leave a membership's discount out, and it fills no cart.
 
-Two things to weigh first. Signing in has been tried on one real account, and worked on Wolt and on Glovo through a browser window. Pricing a basket for that account has not been tried yet. And a platform may restrict an account used this way, as the next section explains.
+Two things to weigh first. Signing in has been tried on one real account, and worked on Wolt and on Glovo through a browser window. Cart filling was tried once on a real account, with one product, and pricing a basket for an account has not been tried yet. And a platform may restrict an account used this way, as the next section explains.
 
 To sign in or out, ask Claude, which gives you a command to run in your own terminal. It opens a browser window at the platform's own sign-in page, where you sign in as usual and then close the browser; this needs Google Chrome or Chromium. What is kept is a token in a file on your computer that only you can read, and signing out deletes it.
 

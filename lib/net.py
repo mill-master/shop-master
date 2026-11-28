@@ -187,10 +187,9 @@ def fetch(url, headers=None, body=None, form=None, timeout=40, acting=False, pat
                     raw = gzip.decompress(raw)
             if struck:
                 _settle(host)
-            if not raw.strip():
-                return {}  # a call that only acknowledges may answer with nothing
             try:
-                return json.loads(raw)
+                # A call that only acknowledges may answer with nothing, or with null as Wolt does when a basket is removed.
+                return (json.loads(raw) if raw.strip() else None) or {}
             except ValueError as odd:
                 raise RuntimeError(f"{call} answered with something that is not JSON") from odd
         except urllib.error.HTTPError as error:
