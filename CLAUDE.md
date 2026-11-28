@@ -14,7 +14,7 @@ echo "<request>" | claude -p --setting-sources project --plugin-dir . --allowedT
 
 The tool keeps its state under the user's home: the delivery point and the sign-in tokens in `.config/shop-master/`, the last run and the pacing record in `.cache/shop-master/`. A test that should leave those alone runs with `HOME` pointed at a scratch directory.
 
-The pacing record is shared by every run under one home: live checks from several shells take turns at one request a second per host, and a host is refused once it has been asked as often in an hour as the tool allows, in a message that names the figure. A scratch `HOME` starts a record of its own, so live checks spread over several scratch homes add up unseen: a day of them drew `429` from Glovo for requests a second apart. Count them as one load.
+The pacing record is shared by every run under one home: live checks from several shells take turns at one request a second per host, and a host is refused once it has been asked as often in an hour as the tool allows, in a message that names the figure. A scratch `HOME` starts a record of its own, so live checks spread over several scratch homes add up unseen: Glovo allows about forty requests in a couple of minutes, and the tool stops itself at thirty in five, so a live check that asks Glovo leaves little for the next one for some minutes. Count them as one load.
 
 A run made signed in asks the platforms in the owner's name. With the owner's sign-ins kept on the machine, make test runs signed out, and make a signed-in one only on the owner's word for that run.
 
